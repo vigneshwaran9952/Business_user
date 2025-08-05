@@ -1,0 +1,12 @@
+Django
+pandas
+numpy
+python-dotenv
+deep-translator
+sentence-transformers
+scikit-learn
+langchain
+langchain-community
+langchain-google-genai
+faiss-cpu
+google-generativeai

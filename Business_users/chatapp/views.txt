@@ -1,0 +1,252 @@
+# views.py
+import os
+import json
+import pandas as pd
+import asyncio
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from dotenv import load_dotenv
+from deep_translator import GoogleTranslator
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from langchain.vectorstores import FAISS
+from langchain.embeddings import HuggingFaceEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain.prompts import PromptTemplate
+from langchain_community.document_loaders import WebBaseLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+# Load environment variables
+load_dotenv()
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+
+# Constants
+DATA_FILE = "data_store.json"
+LANGUAGE_CSV = "language_code.csv"
+SIMILARITY_THRESHOLD = 0.8
+VECTOR_DB_DIR = "faiss_index"
+
+def load_data():
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, 'r', encoding='utf-8') as file:
+            return json.load(file)
+    return {}
+
+def save_data(data):
+    with open(DATA_FILE, 'w', encoding='utf-8') as file:
+        json.dump(data, file, ensure_ascii=False, indent=4)
+
+def preprocess_text(text):
+    return ' '.join(text.lower().strip().split())
+
+def find_similar_question(user_input, stored_data):
+    if not stored_data:
+        return None
+    vectorizer = TfidfVectorizer()
+    stored_questions = list(stored_data.keys())
+    corpus = [preprocess_text(user_input)] + [preprocess_text(q) for q in stored_questions]
+    tfidf_matrix = vectorizer.fit_transform(corpus)
+    similarity_scores = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:])[0]
+    max_score = similarity_scores.max()
+    if max_score >= SIMILARITY_THRESHOLD:
+        return stored_questions[similarity_scores.argmax()]
+    return None
+
+async def fetch_llm_response(question):
+    try:
+        embeddings = HuggingFaceEmbeddings(model_name='all-MiniLM-L6-v2')
+
+        # Load existing FAISS index if available
+        if os.path.exists(VECTOR_DB_DIR):
+            vectordb = FAISS.load_local(VECTOR_DB_DIR, embeddings, allow_dangerous_deserialization=True)
+        else:
+            link = "https://website.rbi.org.in/en/web/rbi"
+            loader = WebBaseLoader(link)
+            docs = loader.load()
+            splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
+            documents = splitter.split_documents(docs)
+            vectordb = FAISS.from_documents(documents, embeddings)
+            vectordb.save_local(VECTOR_DB_DIR)
+
+        retriever = vectordb.as_retriever()
+        relevant_docs = retriever.get_relevant_documents(question)
+        context = "\n\n".join([doc.page_content for doc in relevant_docs])
+
+        prompt = PromptTemplate(
+            input_variables=["question", "context"],
+            template="""
+You are a professional finance assistant. Based only on the context, answer the user's question.
+
+Question: {question}
+Context:
+{context}
+
+Instructions:
+- Give clear and accurate answers.
+- If the answer is unclear, say: "Please check the official website for more information."
+"""
+        )
+
+        final_prompt = prompt.format(question=question, context=context)
+
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-2.0-flash-lite",
+            google_api_key=GOOGLE_API_KEY,
+            temperature=0.2,
+        )
+
+        response = llm.invoke(final_prompt)
+        return response.content.strip()
+
+    except Exception as e:
+        print(f"Document loading error: {e}")
+        return "We couldn't fetch reliable documents to answer this query. Please check the RBI website."
+
+async def translate_text(text, target_lang_code):
+    return await asyncio.get_event_loop().run_in_executor(
+        None, GoogleTranslator(source='auto', target=target_lang_code).translate, text
+    )
+
+def get_language_code(language):
+    df = pd.read_csv(LANGUAGE_CSV)
+    result = df[df["Language"].str.lower() == language.lower()]
+    if not result.empty:
+        return result['Code'].values[0]
+    return None
+
+@csrf_exempt
+async def Business_users(request):
+    if request.method != 'POST':
+        return JsonResponse({"error": "Only POST method allowed."}, status=405)
+
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+        question = data.get("question")
+        language = data.get("language")
+
+        if not question or not language:
+            return JsonResponse({"error": "Missing 'question' or 'language'."}, status=400)
+
+        lang_code = get_language_code(language)
+        if not lang_code:
+            return JsonResponse({"error": "Language not supported."}, status=400)
+
+        stored_data = load_data()
+        similar_question = find_similar_question(question, stored_data)
+
+        if similar_question:
+            english_response = stored_data[similar_question]
+        else:
+            english_response = await fetch_llm_response(question)
+            stored_data[question] = english_response
+            save_data(stored_data)
+
+        translated_response = await translate_text(english_response, lang_code)
+
+        return JsonResponse({"text_response": translated_response}, status=201)
+
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import os
+import json
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from langchain.vectorstores import FAISS
+from langchain.embeddings import HuggingFaceEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain.schema import Document
+from langchain.prompts import PromptTemplate
+from dotenv import load_dotenv
+
+load_dotenv()
+API_KEY = os.getenv("GOOGLE_API_KEY")
+
+SUMMARY_JSON = "pdf_name_summary.json"
+FULL_CONTENT_JSON = "pdf_summaries.json"
+FAISS_PATH = "chatapp/faiss_index"
+
+# 1. Load JSON data
+with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
+    summaries_data = json.load(f)
+
+with open(FULL_CONTENT_JSON, "r", encoding="utf-8") as f:
+    full_data = {item["pdf_name"]: item for item in json.load(f)}
+
+# 2. Create or Load FAISS
+embedding = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+if os.path.exists(FAISS_PATH):
+    vectordb = FAISS.load_local(FAISS_PATH, embedding, allow_dangerous_deserialization=True)
+else:
+    docs = [Document(page_content=item["summary"], metadata={"pdf_name": item["pdf_name"]}) 
+            for item in summaries_data]
+    vectordb = FAISS.from_documents(docs, embedding)
+    vectordb.save_local(FAISS_PATH)
+
+# 3. Prompt Template
+prompt_template = """
+You are an expert banking compliance assistant.
+Answer clearly and accurately using the provided context.
+
+Question: {question}
+
+Context:
+{context}
+
+If the answer is not in the context, say: "The answer is not available in the provided context."
+"""
+
+@csrf_exempt
+def Business_users(request):
+    if request.method != "POST":
+        return JsonResponse({"error": "Use POST method"}, status=405)
+
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+        question = data.get("question")
+        if not question:
+            return JsonResponse({"error": "Missing 'question'"}, status=400)
+
+        # 4. Retrieve Top Summaries
+        retriever = vectordb.as_retriever(search_kwargs={"k": 3})
+        relevant_docs = retriever.get_relevant_documents(question)
+
+        if not relevant_docs:
+            return JsonResponse({"response": "No relevant information found."}, status=200)
+
+        # 5. Build Context from Full Content
+        context_parts = []
+        for doc in relevant_docs:
+            pdf_name = doc.metadata["pdf_name"]
+            if pdf_name in full_data:
+                context_parts.append(full_data[pdf_name]["content"])
+
+        context = "\n\n".join(context_parts)
+
+        # 6. LLM Response
+        llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash-lite", google_api_key=API_KEY)
+        prompt = PromptTemplate(input_variables=["question", "context"], template=prompt_template)
+        final_prompt = prompt.format(question=question, context=context)
+
+        response = llm.invoke(final_prompt)
+
+        return JsonResponse({"response": response.content}, status=200)
+
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
